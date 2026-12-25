@@ -1,9 +1,8 @@
-use super::frame::{Bx, CatAxis, ValAxis, frame, on, value_range};
-use super::legend::cat_label;
+use super::frame::{Bx, CatAxis, Labels, ValAxis, frame, on, value_range};
 use super::lines::{decimate_area, draw_markers, draw_runs};
 use super::trend::{draw_trend_labels, draw_trendlines, max_backward, max_forward, max_forward_slots, supports_trendline};
 use super::{
-    Chart, ChartData, ChartKind, Ctx, Fmt, HAlign, LABEL_SIZE, MAX_CATS, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MIN_BAR_PX, Prim, Rgba, Scale,
+    Chart, ChartData, ChartKind, Ctx, Fmt, HAlign, LABEL_SIZE, MAX_LABELS, MAX_LINE_PTS, MAX_MARKERS, MAX_POINTS, MIN_BAR_PX, Prim, Rgba, Scale,
     SeriesData, TEXT, VAlign, WHITE, clean, nice_scale,
 };
 
@@ -58,6 +57,15 @@ fn has_markers(k: ChartKind) -> bool {
     matches!(k, ChartKind::LineMarkers | ChartKind::LineStacked100Markers)
 }
 
+/// Stroke widths for explicitly selected Excel chart styles.
+fn line_style_width(style: u32) -> f32 {
+    match style {
+        1 => 3.0,
+        9 => 5.0,
+        _ => 2.25,
+    }
+}
+
 /// Bars that fall into one pixel column, merged: extent along the category axis (`a0..=a1`, the
 /// bars' start positions) and along the value axis (`lo..hi`).
 struct BarRun {
@@ -71,6 +79,7 @@ struct BarRun {
 }
 
 impl BarRun {
+    /// Starts a single-bar run at `pos` spanning `lo..hi`.
     fn new(pos: f32, lo: f32, hi: f32) -> Self {
         BarRun { bucket: pos.floor(), a0: pos, a1: pos, lo, hi, merged: false }
     }
@@ -78,6 +87,7 @@ impl BarRun {
     fn touches(&self, lo: f32, hi: f32) -> bool {
         lo <= self.hi && hi >= self.lo
     }
+    /// Extends the merged run to cover `pos` and `lo..hi`.
     fn add(&mut self, pos: f32, lo: f32, hi: f32) {
         self.merged = true;
         self.a0 = self.a0.min(pos);
@@ -112,13 +122,15 @@ struct BarSink {
     bw: f32,
     horizontal: bool,
     color: Rgba,
+    stroke: Option<(Rgba, f32)>,
     nslots: f32,
     k: f32,
 }
 
 impl BarSink {
-    fn new(bw: f32, horizontal: bool, color: Rgba, nslots: f32, k: f32) -> Self {
-        BarSink { run: None, bw, horizontal, color, nslots, k }
+    /// Creates a bar emitter for series slot `k` of `nslots`.
+    fn new(bw: f32, horizontal: bool, color: Rgba, stroke: Option<(Rgba, f32)>, nslots: f32, k: f32) -> Self {
+        BarSink { run: None, bw, horizontal, color, stroke, nslots, k }
     }
     /// Start of this series' slot along the category axis, for the category centered at `c`.
     fn pos(&self, c: f32) -> f32 {
@@ -138,11 +150,10 @@ impl BarSink {
         let pos = self.pos(c);
         let band = self.band();
         if !merge {
-            if self.horizontal {
-                ctx.rect(lo, pos, len, self.bw, self.color, None);
-            } else {
-                ctx.rect(pos, lo, self.bw, len, self.color, None);
-            }
+            let (x, y, w, h) = if self.horizontal { (lo, pos, len, self.bw) } else { (pos, lo, self.bw, len) };
+            // Omit the outline when a bar is no wider/taller than the stroke, so the inner fill never disappears.
+            let stroke = self.stroke.filter(|(_, sw)| w > *sw && h > *sw);
+            ctx.rect(x, y, w, h, self.color, stroke);
             return;
         }
         match &mut self.run {
@@ -154,6 +165,7 @@ impl BarSink {
             }
         }
     }
+    /// Flushes any pending hairline bar run at the end of the series.
     fn finish(self, ctx: &mut Ctx) {
         let band = self.band();
         if let Some(m) = self.run {
@@ -294,8 +306,15 @@ fn column_slots(fams: &[Fam], sec: &[bool]) -> (Vec<usize>, f32) {
     (slot_of, slot_keys.len().max(1) as f32)
 }
 
+/// Renders Cartesian column, bar, line, area, and combination charts.
+///
+/// Resolves series families and their axes, calculates stacking and
+/// category positions, and draws the corresponding primitives.
+/// Explicit chart style 9 adds white outlines to column and bar
+/// rectangles, including stacked and 100%-stacked variants.
 pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx, horizontal: bool) {
-    let ncat = data.categories.len().max(data.series.iter().map(|s| s.values.len()).max().unwrap_or(0)).min(MAX_CATS);
+    // `render` has cut every series and the category list to the chart's point budget.
+    let ncat = data.categories.len().max(data.series.iter().map(|s| s.values.len()).max().unwrap_or(0));
     if ncat == 0 {
         return;
     }
@@ -318,13 +337,14 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
         .filter(|(i, _)| kinds.get(*i).is_some_and(|k| supports_trendline(*k)))
         .map(|(_, s)| max_forward(s))
         .fold(0.0, f64::max);
-    let ncat_slots = ncat.saturating_add(fwd.min(max_forward_slots(ncat)).ceil() as usize).min(MAX_CATS.max(ncat));
-    let labels: Vec<String> = (0..ncat_slots).map(|j| if j < ncat { cat_label(data, j) } else { String::new() }).collect();
-    // Outer levels padded to the slots (forecast slots stay in the last group).
-    let outer: Vec<Vec<String>> =
-        data.category_levels.iter().map(|l| (0..ncat_slots).map(|j| l.get(j).cloned().unwrap_or_default()).collect()).collect();
+    let ncat_slots = ncat.saturating_add(fwd.min(max_forward_slots(ncat)).ceil() as usize).min(MAX_POINTS.max(ncat));
+    // Forecast slots have no label; only the labels the axis draws are built.
+    let labels = Labels::Cats { data, cats: ncat, slots: ncat_slots, tail: "" };
+    // Outer levels cut to the slots (forecast slots stay in the last group: a missing entry
+    // starts no group).
+    let outer: Vec<&[String]> = data.category_levels.iter().map(|l| l.get(..ncat_slots).unwrap_or(l)).collect();
     let (area, table) = super::table::reserve(ctx, chart, data, area, ncat_slots);
-    let category_axis = super::table::category_axis(&table, &labels, &outer);
+    let category_axis = super::table::category_axis(&table, labels, &outer);
     let plot = frame(ctx, area, category_axis, &y1, y2.as_ref(), horizontal, chart.gridlines);
     if !plot.ok() {
         return;
@@ -392,7 +412,8 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                     let k = slot_of.get(i).copied().unwrap_or(0) as f32;
                     // Hairline bars are merged per pixel column (their envelope is what shows).
                     let cull = merge_hairlines(bw, labels_on);
-                    let mut sink = BarSink::new(bw, horizontal, s.color, nslots, k);
+                    let stroke = (chart.style == 9).then_some((WHITE, 1.0));
+                    let mut sink = BarSink::new(bw, horizontal, s.color, stroke, nslots, k);
                     for (j, sp) in row.iter().enumerate() {
                         let Some((b, t)) = sp else { continue };
                         let (pb, pt) = (vpos(*b, &sc), vpos(*t, &sc));
@@ -429,7 +450,7 @@ pub(super) fn cartesian(ctx: &mut Ctx, chart: &Chart, data: &ChartData, area: Bx
                 }
                 _ => {
                     let pts: Vec<Option<[f32; 2]>> = row.iter().enumerate().map(|(j, sp)| sp.map(|(_, t)| [center(j), vpos(t, &sc)])).collect();
-                    draw_runs(ctx, &pts, s.color, 2.25, s.smooth.then_some(plot));
+                    draw_runs(ctx, &pts, s.color, line_style_width(chart.style), s.smooth.then_some(plot));
                     let k = kinds.get(i).copied().unwrap_or(ChartKind::Line);
                     if has_markers(k) && cw >= 3.0 {
                         draw_markers(ctx, pts.iter().flatten().copied(), 3.5, s.color);
@@ -574,7 +595,7 @@ mod tests {
         let full = SeriesData { values: vec![Some(1.0); 3], ..SeriesData::default() };
         let data = ChartData { series: vec![empty.clone(), full, empty], ..ChartData::default() };
         let fams = [Fam::Col; 3];
-        let spans = series_spans(&data, &fams, &[false; 3], MAX_CATS);
-        assert_eq!(spans.iter().map(Vec::len).collect::<Vec<_>>(), [0, MAX_CATS, 0]);
+        let spans = series_spans(&data, &fams, &[false; 3], 20_000);
+        assert_eq!(spans.iter().map(Vec::len).collect::<Vec<_>>(), [0, 20_000, 0]);
     }
 }
